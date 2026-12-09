@@ -31,8 +31,8 @@ get_symm_buffer_size_for_sm90_mega_moe(
     const bool& use_fp8_dispatch, const std::string& activation) {
     DG_HOST_ASSERT(num_ranks > 0);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
-    if (not use_fp8_dispatch)
-        DG_HOST_UNREACHABLE("SM90 FP8 MegaMoE currently supports FP8 dispatch only");
+    DG_HOST_ASSERT(use_fp8_dispatch or activation == "swiglu");
+    DG_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     // SwiGLU and SiTU share one buffer layout: the activation only changes the L1 epilogue math.
     if (activation != "swiglu" and activation != "situ")
         DG_HOST_UNREACHABLE("SM90 FP8 MegaMoE supports the swiglu and situ activations only");
@@ -51,20 +51,22 @@ get_symm_buffer_size_for_sm90_mega_moe(
         num_max_pool_tokens);
 
     // Layouts
-    const auto fp8_token_layout = layout::Data(hidden);
+    const auto token_dtype = use_fp8_dispatch ? torch::kFloat8_e4m3fn : torch::kBFloat16;
+    const int element_bytes = use_fp8_dispatch ? 1 : 2;
+    const auto token_layout = layout::Data(hidden * element_bytes);
     const auto bf16_token_layout = layout::Data(hidden * 2);
-    const auto fp8_intermediate_token_layout = layout::Data(intermediate_hidden);
+    const auto intermediate_token_layout = layout::Data(intermediate_hidden * element_bytes);
     // Pool SFs are MN-major; their 128-token outer stride remains TMA-aligned
     // even when one logical token's SF byte count is not.
-    const auto fp8_sf_layout = layout::Data(hidden / 32, false);
-    const auto fp8_intermediate_sf_layout = layout::Data(intermediate_hidden / 16, false);
+    const auto fp8_sf_layout = layout::Data(use_fp8_dispatch ? hidden / 32 : 0, false);
+    const auto fp8_intermediate_sf_layout = layout::Data(use_fp8_dispatch ? intermediate_hidden / 16 : 0, false);
     const auto input_topk_idx_layout = layout::Data(num_topk * sizeof(int64_t), false);
     const auto input_topk_weights_layout = layout::Data(num_topk * sizeof(float), false);
     const auto l1_topk_weights_layout = layout::Data(sizeof(float), false);
 
     // Input buffers
     const auto input_token_buffer = layout::Buffer(
-        fp8_token_layout, 1, num_max_tokens_per_rank,
+        token_layout, 1, num_max_tokens_per_rank,
         workspace.get_end_ptr());
     const auto input_sf_buffer = layout::Buffer(
         fp8_sf_layout, 1, num_max_tokens_per_rank,
@@ -78,11 +80,11 @@ get_symm_buffer_size_for_sm90_mega_moe(
 
     // BLOCK_M=64 is the worst case for the allocated SF pool capacity.
     const auto num_max_padded_sf_pool_tokens =
-        layout::nv_moe::get_num_sf_ring_tokens(num_max_pool_tokens, 64);
+        use_fp8_dispatch ? layout::nv_moe::get_num_sf_ring_tokens(num_max_pool_tokens, 64) : 0;
 
     // L1 input buffer
     const auto l1_token_buffer = layout::Buffer(
-        fp8_token_layout, 1, num_max_pool_tokens,
+        token_layout, 1, num_max_pool_tokens,
         input_topk_weights_buffer.get_end_ptr());
     const auto l1_sf_buffer = layout::Buffer(
         fp8_sf_layout, 1, num_max_padded_sf_pool_tokens,
@@ -93,7 +95,7 @@ get_symm_buffer_size_for_sm90_mega_moe(
 
     // L2 input buffer
     const auto l2_token_buffer = layout::Buffer(
-        fp8_intermediate_token_layout, 1, num_max_pool_tokens,
+        intermediate_token_layout, 1, num_max_pool_tokens,
         l1_topk_weights_buffer.get_end_ptr());
     const auto l2_sf_buffer = layout::Buffer(
         fp8_intermediate_sf_layout, 1, num_max_padded_sf_pool_tokens,
@@ -109,10 +111,10 @@ get_symm_buffer_size_for_sm90_mega_moe(
         auto x = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_token_buffer.base)),
             {num_max_tokens_per_rank, hidden},
-            torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
+            torch::TensorOptions().dtype(token_dtype).device(buffer.device()));
         auto x_sf = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_sf_buffer.base)),
-            {num_max_tokens_per_rank, hidden / 128},
+            {num_max_tokens_per_rank, use_fp8_dispatch ? hidden / 128 : 0},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         auto topk_idx = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_topk_idx_buffer.base)),
@@ -125,19 +127,19 @@ get_symm_buffer_size_for_sm90_mega_moe(
         auto l1_acts = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l1_token_buffer.base)),
             {num_max_pool_tokens, hidden},
-            torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
+            torch::TensorOptions().dtype(token_dtype).device(buffer.device()));
         auto l1_acts_sf = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l1_sf_buffer.base)),
-            {num_max_padded_sf_pool_tokens, hidden / 128},
+            {num_max_padded_sf_pool_tokens, use_fp8_dispatch ? hidden / 128 : 0},
             {1, num_max_padded_sf_pool_tokens},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         auto l2_acts = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l2_token_buffer.base)),
             {num_max_pool_tokens, intermediate_hidden},
-            torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
+            torch::TensorOptions().dtype(token_dtype).device(buffer.device()));
         auto l2_acts_sf = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l2_sf_buffer.base)),
-            {num_max_padded_sf_pool_tokens, intermediate_hidden / 64},
+            {num_max_padded_sf_pool_tokens, use_fp8_dispatch ? intermediate_hidden / 64 : 0},
             {1, num_max_padded_sf_pool_tokens},
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         return std::make_tuple(x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf);
@@ -288,6 +290,46 @@ static void fp8_mega_moe(
         sym_buffer.zero_();
 }
 
+static void sm90_bf16_mega_moe_api(
+    const torch::Tensor& y, const torch::Tensor& l1, const torch::Tensor& l2,
+    const std::optional<torch::Tensor>& stats, const torch::Tensor& sym_buffer,
+    const std::vector<int64_t>& pointers, const int rank,
+    const int capacity, const int experts, const int topk,
+    const std::optional<float>& clamp, const bool fast_math) {
+    DG_HOST_ASSERT(jit->device.get_arch_major() == 9);
+    DG_HOST_ASSERT(not pointers.empty() and pointers.size() <= layout::kNumMaxRanks);
+    DG_HOST_ASSERT(rank >= 0 and static_cast<size_t>(rank) < pointers.size());
+    DG_HOST_ASSERT(y.dim() == 2 and l1.dim() == 3 and l2.dim() == 3);
+    DG_HOST_ASSERT(y.is_cuda() and y.get_device() == c10::cuda::current_device());
+    for (const auto& tensor : {y, l1, l2})
+        DG_HOST_ASSERT(tensor.device() == y.device() and tensor.is_contiguous() and
+                       tensor.scalar_type() == torch::kBFloat16);
+    DG_HOST_ASSERT(sym_buffer.device() == y.device() and sym_buffer.is_contiguous());
+    DG_HOST_ASSERT(pointers[rank] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
+    const auto [local_experts, double_intermediate, hidden] = get_shape<3>(l1);
+    const auto [local_experts_l2, hidden_l2, intermediate] = get_shape<3>(l2);
+    DG_HOST_ASSERT(local_experts > 0 and local_experts == local_experts_l2 and
+                   static_cast<size_t>(experts) == local_experts * pointers.size());
+    DG_HOST_ASSERT(hidden == hidden_l2 and y.size(1) == hidden and
+                   double_intermediate == 2 * intermediate and y.size(0) <= capacity);
+    if (stats.has_value())
+        DG_HOST_ASSERT(stats->device() == y.device() and stats->is_contiguous() and
+                       stats->scalar_type() == torch::kInt and stats->numel() == local_experts);
+    const auto activation_clamp = clamp.value_or(std::numeric_limits<float>::infinity());
+    DG_HOST_ASSERT(activation_clamp >= 0);
+    const auto [bytes, slice] = get_symm_buffer_size_for_sm90_mega_moe(
+        static_cast<int>(pointers.size()), experts, capacity, topk, hidden, intermediate,
+        false, "swiglu");
+    DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(bytes));
+    const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_sf, l2_acts, l2_sf] = slice(sym_buffer);
+    sm90_fp8_mega_moe(y, l1_acts, l1_sf, l2_acts, l2_sf, l1, l2, {}, {}, stats,
+                     pointers, rank, capacity, local_experts, static_cast<int>(y.size(0)),
+                     topk, hidden, intermediate, activation_clamp, fast_math,
+                     false, 0.0f, 0.0f, true);
+    if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG", 0))
+        sym_buffer.zero_();
+}
+
 // SwiGLU-only signature kept for callers that predate SiTU.
 static void fp8_mega_moe_swiglu(
     const torch::Tensor& y,
@@ -317,6 +359,7 @@ static void register_sm90_apis(pybind11::module_& m) {
     // Two overloads: the original 14-argument call and the one carrying the SiTU betas.
     m.def("fp8_mega_moe", &fp8_mega_moe_swiglu);
     m.def("fp8_mega_moe", &fp8_mega_moe);
+    m.def("sm90_bf16_mega_moe", &sm90_bf16_mega_moe_api);
 }
 
 } // namespace deep_gemm::mega

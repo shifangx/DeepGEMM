@@ -35,6 +35,7 @@ public:
         bool fast_math;
         bool bf16_scaled_accum;
         bool use_situ;
+        bool native_bf16;
         float situ_beta, situ_linear_beta;
         KernelPhase kernel_phase;
         MegaMoESM90Config config;
@@ -83,6 +84,13 @@ public:
             fast_tanh_define = "#define DG_SM90_SITU_TANH_LUT 1\n#define DG_SM90_SITU_TANH_LUT_VALUES ";
             for (int i = 0; i <= 256; ++ i)
                 fast_tanh_define += std::format("{}{:.9e}f", i == 0 ? "" : ", ", std::tanh(i / 32.0));
+        }
+        if (args.native_bf16) {
+            fast_tanh_define += R"(
+#define DG_SM90_MEGA_MOE_NATIVE_BF16
+#define sm90_fp8_mega_moe_l1_impl sm90_bf16_mega_moe_l1_impl
+#define sm90_fp8_mega_moe_l2_impl sm90_bf16_mega_moe_l2_impl
+)";
         }
         deep_jit::cuda::CompilerOptions compiler_options;
         if (args.kernel_phase == KernelPhase::Linear1 and env_is("DG_SM90_MOE_USE_FAST_MATH", "1"))
@@ -168,7 +176,8 @@ static void sm90_fp8_mega_moe(
     const bool& fast_math,
     const bool& use_situ = false,
     const float& situ_beta = 0.0f,
-    const float& situ_linear_beta = 0.0f
+    const float& situ_linear_beta = 0.0f,
+    const bool native_bf16 = false
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -184,13 +193,31 @@ static void sm90_fp8_mega_moe(
         hidden, intermediate_hidden,
         num_padded_sf_pool_tokens
     };
-    const auto launch_config = select_mega_moe_sm90(heuristic_input);
+    const auto launch_config = [&]() {
+        if (not native_bf16)
+            return select_mega_moe_sm90(heuristic_input);
+        // One math warpgroup. BK128 contains two 128-byte BF16 TMA planes.
+        // Reuse the FP8 route scheduler, but do not reserve scale stages.
+        const MegaMoESM90Config phase {
+            .block_m = 64, .block_n = 128, .block_k = 128,
+            .num_max_pool_tokens = static_cast<int>(l1_acts.size(0)),
+            .num_padded_sf_pool_tokens = 0, .sf_pool_stride_tokens = 0,
+            .num_experts_per_wave = num_experts_per_rank,
+            .num_sms = num_sms, .num_stages = 3,
+            .smem_size = SM90ArchSpec::smem_capacity,
+            .num_dispatch_threads = 64, .num_non_epilogue_threads = 64,
+            .num_epilogue_threads = 128,
+            .direct_l2_scatter = false, .nmajor_schedule = false,
+            .one_warp_cleanup = false, .swap_ab = false,
+        };
+        return Sm90MoeLaunchConfig{phase, phase, {}};
+    }();
     const auto& l1_config = launch_config.l1;
     const auto& l2_config = launch_config.l2;
     const auto combine_smem_before_barriers =
         get_sm90_moe_pre_barrier_smem_size_for_combine(
             heuristic_input, l2_config);
-    if (not layout::is_sm90_moe_combine_vectorization_legal(
+    if (not native_bf16 and not layout::is_sm90_moe_combine_vectorization_legal(
             static_cast<uint32_t>(hidden),
             static_cast<uint32_t>(l2_config.num_epilogue_threads / 32),
             combine_smem_before_barriers,
@@ -205,7 +232,7 @@ static void sm90_fp8_mega_moe(
     // Weight SF: block (128, 128) raw float pointer (no TMA descriptor).
     constexpr int kGranK = 128;
     constexpr int kL2ActsSFGranK = 64;
-    constexpr int kTMATileK = 128;
+    const int kTMATileK = native_bf16 ? 64 : 128;
     constexpr int kMaxTMABoxN = 256;
     // A BK256 pipeline stage is represented in shared memory as two adjacent
     // independently-swizzled BK128 TMA tiles. Keep the tensor-map box at 128
@@ -225,7 +252,7 @@ static void sm90_fp8_mega_moe(
                                                      l1_tma_block_k, l1_config.block_m,
                                                      static_cast<int>(l1_acts.stride(-2)),
                                                      128);
-    const auto tensor_map_l1_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_acts_sf,
+    const auto tensor_map_l1_acts_sf = native_bf16 ? CUtensorMap{} : make_tma_sf_desc(cute::UMMA::Major::MN, l1_acts_sf,
                                                         l1_config.sf_pool_stride_tokens, hidden,
                                                         l1_config.block_m, kGranK,
                                                         1, 0);
@@ -259,7 +286,7 @@ static void sm90_fp8_mega_moe(
                                                      l2_tma_block_k, l2_config.block_m,
                                                      static_cast<int>(l2_acts.stride(-2)),
                                                      128);
-    const auto tensor_map_l2_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_acts_sf,
+    const auto tensor_map_l2_acts_sf = native_bf16 ? CUtensorMap{} : make_tma_sf_desc(cute::UMMA::Major::MN, l2_acts_sf,
                                                         l2_config.sf_pool_stride_tokens, intermediate_hidden,
                                                         l2_config.block_m, kL2ActsSFGranK,
                                                         1, 0);
@@ -285,6 +312,7 @@ static void sm90_fp8_mega_moe(
         .fast_math = fast_math,
         .bf16_scaled_accum = bf16_scaled_accum,
         .use_situ = use_situ,
+        .native_bf16 = native_bf16,
         .situ_beta = situ_beta, .situ_linear_beta = situ_linear_beta,
         .kernel_phase = SM90FP8MegaMoERuntime::KernelPhase::Linear1,
         .config = l1_config,
@@ -295,12 +323,12 @@ static void sm90_fp8_mega_moe(
         .tensor_map_l1_acts = tensor_map_l1_acts,
         .tensor_map_l1_acts_sf = tensor_map_l1_acts_sf,
         .tensor_map_l1_weights = tensor_map_l1_weights,
-        .l1_weights_sf = l1_weights_sf.data_ptr<float>(),
+        .l1_weights_sf = native_bf16 ? nullptr : l1_weights_sf.data_ptr<float>(),
         .tensor_map_l1_output = tensor_map_l1_output,
         .tensor_map_l2_acts = tensor_map_l2_acts,
         .tensor_map_l2_acts_sf = tensor_map_l2_acts_sf,
         .tensor_map_l2_weights = tensor_map_l2_weights,
-        .l2_weights_sf = l2_weights_sf.data_ptr<float>(),
+        .l2_weights_sf = native_bf16 ? nullptr : l2_weights_sf.data_ptr<float>(),
         .options = {}
     };
     const auto launch_with_phase = [&](const SM90FP8MegaMoERuntime::KernelPhase kernel_phase,
@@ -322,8 +350,10 @@ static void sm90_fp8_mega_moe(
         SM90FP8MegaMoERuntime::compile_and_launch(kernel_name, split_args);
     };
 
-    launch_with_phase(SM90FP8MegaMoERuntime::KernelPhase::Linear1, "sm90_fp8_mega_moe_l1_impl");
-    launch_with_phase(SM90FP8MegaMoERuntime::KernelPhase::Linear2, "sm90_fp8_mega_moe_l2_impl");
+    launch_with_phase(SM90FP8MegaMoERuntime::KernelPhase::Linear1,
+                      native_bf16 ? "sm90_bf16_mega_moe_l1_impl" : "sm90_fp8_mega_moe_l1_impl");
+    launch_with_phase(SM90FP8MegaMoERuntime::KernelPhase::Linear2,
+                      native_bf16 ? "sm90_bf16_mega_moe_l2_impl" : "sm90_fp8_mega_moe_l2_impl");
 }
 
 } // namespace deep_gemm

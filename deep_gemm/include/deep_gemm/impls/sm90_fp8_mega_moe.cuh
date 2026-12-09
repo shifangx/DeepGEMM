@@ -209,6 +209,12 @@ CUTLASS_DEVICE void
 sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
+#ifdef DG_SM90_MEGA_MOE_NATIVE_BF16
+    constexpr bool kNativeBF16 = true;
+#else
+    constexpr bool kNativeBF16 = false;
+#endif
+    using input_dtype_t = std::conditional_t<kNativeBF16, cutlass::bfloat16_t, cutlass::float_e4m3_t>;
     constexpr uint32_t L1_SHAPE_N = kIntermediateHidden * 2;
     constexpr uint32_t L1_SHAPE_K = kHidden;
     constexpr uint32_t L2_SHAPE_N = kHidden;
@@ -257,45 +263,45 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
     if (warp_idx == 0 and cute::elect_one_sync()) {
         if constexpr (MegaMoEPhase::runs_linear1) {
             cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
-            cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
+            if constexpr (not kNativeBF16) cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
             cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
             cute::prefetch_tma_descriptor(&tensor_map_l1_output);
         }
         if constexpr (MegaMoEPhase::runs_linear2) {
             cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
-            cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
+            if constexpr (not kNativeBF16) cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
             cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
         }
     }
 
-    // L2 activation SFs use per-64 K granularity in the nv_dev workspace.
+    // L2 FP8 activation SFs use per-64 K granularity in the workspace.
     const auto workspace = layout::nv_moe::Workspace(
         sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank,
         kNumTopk, kNumMaxPoolTokens);
 
-    constexpr auto fp8_token_layout              = layout::Data(kHidden);
-    constexpr auto fp8_intermediate_token_layout = layout::Data(kIntermediateHidden);
+    constexpr auto routed_token_layout              = layout::Data(kHidden * sizeof(input_dtype_t));
+    constexpr auto routed_intermediate_layout = layout::Data(kIntermediateHidden * sizeof(input_dtype_t));
     // MN-major pool SFs keep a TMA-aligned 128-token outer stride even when
     // one logical token's SF byte count is not 16-byte aligned.
-    constexpr auto fp8_sf_layout = layout::Data(kHidden / 32, false);
-    constexpr auto fp8_intermediate_sf_layout = layout::Data(kIntermediateHidden / 16, false);
+    constexpr auto fp8_sf_layout = layout::Data(kNativeBF16 ? 0u : kHidden / 32, false);
+    constexpr auto fp8_intermediate_sf_layout = layout::Data(kNativeBF16 ? 0u : kIntermediateHidden / 16, false);
     constexpr auto input_topk_idx_layout         = layout::Data(kNumTopk * sizeof(int64_t), false);
     constexpr auto input_topk_weights_layout     = layout::Data(kNumTopk * sizeof(float), false);
     constexpr auto l1_topk_weights_layout        = layout::Data(sizeof(float), false);
 
     // Registered input area
-    const auto input_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxTokensPerRank, workspace.get_end_ptr());
+    const auto input_token_buffer        = layout::Buffer(routed_token_layout, 1, kNumMaxTokensPerRank, workspace.get_end_ptr());
     const auto input_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumMaxTokensPerRank, input_token_buffer.get_end_ptr());
     const auto input_topk_idx_buffer     = layout::Buffer(input_topk_idx_layout, 1, kNumMaxTokensPerRank, input_sf_buffer.get_end_ptr());
     const auto input_topk_weights_buffer = layout::Buffer(input_topk_weights_layout, 1, kNumMaxTokensPerRank, input_topk_idx_buffer.get_end_ptr());
 
     // L1 input area
-    const auto l1_token_buffer        = layout::Buffer(fp8_token_layout, 1, kNumMaxPoolTokens, input_topk_weights_buffer.get_end_ptr());
+    const auto l1_token_buffer        = layout::Buffer(routed_token_layout, 1, kNumMaxPoolTokens, input_topk_weights_buffer.get_end_ptr());
     const auto l1_sf_buffer           = layout::Buffer(fp8_sf_layout, 1, kNumPaddedSFPoolTokens, l1_token_buffer.get_end_ptr());
     const auto l1_topk_weights_buffer = layout::Buffer(l1_topk_weights_layout, 1, kNumMaxPoolTokens, l1_sf_buffer.get_end_ptr());
 
     // L2 input area
-    const auto l2_token_buffer = layout::Buffer(fp8_intermediate_token_layout, 1, kNumMaxPoolTokens, l1_topk_weights_buffer.get_end_ptr());
+    const auto l2_token_buffer = layout::Buffer(routed_intermediate_layout, 1, kNumMaxPoolTokens, l1_topk_weights_buffer.get_end_ptr());
     const auto l2_sf_buffer    = layout::Buffer(fp8_intermediate_sf_layout, 1, kNumPaddedSFPoolTokens, l2_token_buffer.get_end_ptr());
     DG_STATIC_ASSERT(kSFPoolStrideTokens <= kNumPaddedSFPoolTokens,
                      "Logical SF pool stride must fit in the allocated SF pool capacity");
@@ -307,8 +313,8 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
         combine_token_layout, kNumTopk, kNumMaxTokensPerRank, l2_sf_buffer.get_end_ptr());
 
     // GEMM data types and shape constants
-    using a_dtype_t = cutlass::float_e4m3_t;
-    using b_dtype_t = cutlass::float_e4m3_t;
+    using a_dtype_t = input_dtype_t;
+    using b_dtype_t = input_dtype_t;
     constexpr auto kWarpgroupLayout = layout::get_sm90_moe_warpgroup_layout(
         BLOCK_M, BLOCK_N, kNumEpilogueWarpgroups);
     constexpr bool kSplitNWarpgroups = kWarpgroupLayout.split_n;
@@ -341,7 +347,7 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
     constexpr uint32_t kSwizzleBMode   = 128;
     constexpr uint32_t kGranK          = 128;          // L1 acts SF, weights SF
     constexpr uint32_t kL2ActsSFGranK  = 64;           // L2 acts SF (per-64 K, SM90 only)
-    constexpr uint32_t kTMATileK       = 128;
+    constexpr uint32_t kTMATileK       = 128 / sizeof(input_dtype_t);
     constexpr uint32_t kNumTMATilesPerStage = BLOCK_K / kTMATileK;
     constexpr uint32_t kTMATileN = BLOCK_N > 256 ? 256 : BLOCK_N;
     constexpr uint32_t kNumTMANTilesPerStage = BLOCK_N / kTMATileN;
@@ -357,7 +363,7 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
     constexpr uint32_t SMEM_EXPERT_COUNT_SIZE =
         math::constexpr_align<uint32_t>(kNumExperts * sizeof(uint32_t), kSharedMemoryAlignment);
     constexpr uint32_t SMEM_SEND_BUFFER_SIZE =
-        math::constexpr_align(fp8_token_layout.get_num_bytes() * kNumDispatchWarps, kSharedMemoryAlignment);
+        math::constexpr_align(routed_token_layout.get_num_bytes() * kNumDispatchWarps, kSharedMemoryAlignment);
     constexpr uint32_t SMEM_A_SIZE_PER_STAGE = LOAD_BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
     constexpr uint32_t SMEM_B_SIZE_PER_STAGE = LOAD_BLOCK_N * BLOCK_K * sizeof(b_dtype_t);
     // SFA holds one aligned BLOCK_M-float vector per 64 channels. L1 uses every
@@ -366,11 +372,11 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
         math::constexpr_align<uint32_t>(BLOCK_M * sizeof(float), 128u) / sizeof(float);
     constexpr uint32_t kNumL2SFAKGroups = BLOCK_K / kL2ActsSFGranK;
     constexpr uint32_t SMEM_SFA_SIZE_PER_STAGE =
-        kNumL2SFAKGroups * kL2SFAHalfStride * sizeof(float);
+        kNativeBF16 ? 0 : kNumL2SFAKGroups * kL2SFAHalfStride * sizeof(float);
     // CD output: max of L1 FP8 (BLOCK_M * (BLOCK_N/2) * 1 byte * num_wg) and
     // L2 BF16 contribution.
     constexpr uint32_t SMEM_CD_L1_SIZE = MegaMoEPhase::runs_linear1 ?
-        kNumEpilogueWarpgroups * WG_BLOCK_M * WG_L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t) : 0u;
+        kNumEpilogueWarpgroups * WG_BLOCK_M * WG_L1_OUT_BLOCK_N * sizeof(input_dtype_t) : 0u;
     constexpr uint32_t SMEM_CD_L2_SIZE = (!MegaMoEPhase::runs_linear2 || kDirectL2Scatter) ? 0u :
         kNumEpilogueWarpgroups * WG_BLOCK_M * WG_BLOCK_N * kCombineElementBytes;
     constexpr uint32_t SMEM_CD_SWAP_L1_FP32_SIZE =
@@ -416,7 +422,7 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
     // SMEM pointers
     auto smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer);
     const auto smem_send_buffers = layout::Buffer(
-        fp8_token_layout, kNumDispatchWarps, 1,
+        routed_token_layout, kNumDispatchWarps, 1,
         math::advance_ptr(smem_buffer, SMEM_EXPERT_COUNT_SIZE));
 
     auto smem_gemm_base = math::advance_ptr(
@@ -772,23 +778,25 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
                     pull_buffer.get_base_ptr(),
                     sym_buffer.map(input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(),
                                    current_rank_in_expert_idx),
-                    pull_mbarrier, kHidden);
+                    pull_mbarrier, pull_buffer.get_num_bytes());
             }
             __syncwarp();
 
-            // Copy SF: per-128 K floats, written linearly (no UTCCP transpose).
-            constexpr uint32_t kNumSFFloats = kHidden / 128;
-            DG_STATIC_ASSERT(kNumSFFloats > 0 and kHidden % 128 == 0, "Invalid SF");
-            const auto remote_sf_ptr = sym_buffer.map(
-                input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<float>(),
-                current_rank_in_expert_idx);
-            const auto local_sf_ptr  = l1_sf_buffer.get_base_ptr<float>();
-            const uint32_t sf_pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
-            #pragma unroll
-            for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFFloats, 32u); ++ i) {
-                const uint32_t j = i * 32 + lane_idx;
-                if (j < kNumSFFloats)
-                    local_sf_ptr[j * kSFPoolStrideTokens + sf_pool_token_idx] = remote_sf_ptr[j];
+            if constexpr (not kNativeBF16) {
+                // Copy SF: per-128 K floats, written linearly (no UTCCP transpose).
+                constexpr uint32_t kNumSFFloats = kHidden / 128;
+                DG_STATIC_ASSERT(kNumSFFloats > 0 and kHidden % 128 == 0, "Invalid SF");
+                const auto remote_sf_ptr = sym_buffer.map(
+                    input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<float>(),
+                    current_rank_in_expert_idx);
+                const auto local_sf_ptr  = l1_sf_buffer.get_base_ptr<float>();
+                const uint32_t sf_pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
+                #pragma unroll
+                for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFFloats, 32u); ++ i) {
+                    const uint32_t j = i * 32 + lane_idx;
+                    if (j < kNumSFFloats)
+                        local_sf_ptr[j * kSFPoolStrideTokens + sf_pool_token_idx] = remote_sf_ptr[j];
+                }
             }
             __syncwarp();
 
@@ -799,7 +807,7 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
                     current_rank_in_expert_idx);
                 *l1_topk_weights_buffer.get_data_buffer(pool_token_idx).get_base_ptr<float>() = weight;
 
-                ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kHidden);
+                ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, pull_buffer.get_num_bytes());
                 ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
 
                 ptx::tma_store_1d(
@@ -866,7 +874,9 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
                     }
 
                     // TMA load SFA with A on the same producer warp.
-                    if (is_linear1_phase) {
+                    if constexpr (kNativeBF16) {
+                        full_barriers[stage_idx]->arrive_and_expect_tx(SMEM_A_SIZE_PER_STAGE);
+                    } else if (is_linear1_phase) {
                         // L1 SFA per-128: one vector per BK128 plane.
                         #pragma unroll
                         for (uint32_t sf_group = 0;
@@ -1721,7 +1731,32 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
                 }
             };
 
-            if constexpr (BLOCK_K == 256) {
+            if constexpr (kNativeBF16) {
+                using BF16MMA = typename mma::sm90::BF16MMASelector<WG_BLOCK_N>::type;
+                static_assert(BF16MMA::kNumAccum == kAccumPerThread);
+                for (uint32_t block = 0; block < num_k_blocks; advance_pipeline(block)) {
+                    full_barriers[stage_idx]->wait(phase);
+                    #pragma unroll
+                    for (auto& v : final_accum) ptx::warpgroup_fence_operand(v);
+                    ptx::warpgroup_arrive();
+                    #pragma unroll
+                    for (uint32_t tile = 0; tile < kNumTMATilesPerStage; ++tile) {
+                        #pragma unroll
+                        for (uint32_t k = 0; k < kTMATileK; k += BF16MMA::K) {
+                            auto desc_a = mma::sm90::make_smem_desc(smem_a[stage_idx] +
+                                (tile * LOAD_BLOCK_M + row_block_offset) * kTMATileK + k, 1);
+                            auto desc_b = mma::sm90::make_smem_desc(smem_b[stage_idx] +
+                                (tile * LOAD_BLOCK_N + wg_n_idx) * kTMATileK + k, 1);
+                            BF16MMA::wgmma(desc_a, desc_b, final_accum, block != 0 or tile != 0 or k != 0);
+                        }
+                    }
+                    ptx::warpgroup_commit_batch();
+                    ptx::warpgroup_wait<0>();
+                    #pragma unroll
+                    for (auto& v : final_accum) ptx::warpgroup_fence_operand(v);
+                    arrive_empty_barrier(stage_idx);
+                }
+            } else if constexpr (BLOCK_K == 256) {
                 run_bk256_gemm_loop();
             } else if constexpr (kBF16ScaledAccum and not kSwapABActive) {
                 run_bf16_scaled_accum_gemm_loop();
@@ -1740,7 +1775,42 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
             }
 
             if (is_linear1_phase) {
-                if constexpr (kSwapABActive) {
+                if constexpr (kNativeBF16) {
+                    static_assert(kNumEpilogueWarpgroups == 1);
+                    auto* output = reinterpret_cast<nv_bfloat16*>(smem_cd_base);
+                    const auto activate = [](float g, float u) {
+                        g = __bfloat162float(__float2bfloat16_rn(g));
+                        u = __bfloat162float(__float2bfloat16_rn(u));
+                        if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
+                            g = cute::min(g, kActivationClamp);
+                            u = cute::min(cute::max(u, -kActivationClamp), kActivationClamp);
+                        }
+                        return __float2bfloat16_rn(sm90_fp8_mega_moe_gated_activation<
+                            kFastMath, kUseSiTU, kSiTUBeta, kSiTULinearBeta>(g, u));
+                    };
+                    #pragma unroll
+                    for (uint32_t p = 0; p < kAccumPerThread / 8; ++p) {
+                        auto* pair = final_accum + p * 8;
+                        const auto col = p * 8 + col_idx * 2;
+                        if (valid_r0) {
+                            output[r_0 * L1_OUT_BLOCK_N + col] = activate(pair[0], pair[4]);
+                            output[r_0 * L1_OUT_BLOCK_N + col + 1] = activate(pair[1], pair[5]);
+                        }
+                        if (valid_r1) {
+                            output[r_1 * L1_OUT_BLOCK_N + col] = activate(pair[2], pair[6]);
+                            output[r_1 * L1_OUT_BLOCK_N + col + 1] = activate(pair[3], pair[7]);
+                        }
+                    }
+                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx);
+                    if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
+                        cute::tma_store_fence();
+                        cute::SM90_TMA_STORE_2D::copy(&tensor_map_l1_output, output,
+                            n_block_idx * L1_OUT_BLOCK_N, m_idx);
+                        cute::tma_store_arrive();
+                    }
+                    __syncwarp();
+                    ptx::tma_store_wait<0>();
+                } else if constexpr (kSwapABActive) {
                     auto gated = [](const float& g, const float& u) -> float {
                         return sm90_fp8_mega_moe_gated_activation<
                             kFastMath, kUseSiTU, kSiTUBeta, kSiTULinearBeta>(g, u);
@@ -2044,6 +2114,19 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
                     }
                 }
             } else {
+                if constexpr (kNativeBF16) {
+                    // Round the intermediate activation before L2, and apply
+                    // the routing weight to the FP32 L2 result before scatter.
+                    const auto route_weight = [&](uint32_t row, bool valid) {
+                        return valid ? *l1_topk_weights_buffer.get_data_buffer(m_idx + row)
+                            .template get_base_ptr<float>() : 0.0f;
+                    };
+                    const auto weight0 = route_weight(row_offset_r0, valid_r0);
+                    const auto weight1 = route_weight(row_offset_r1, valid_r1);
+                    #pragma unroll
+                    for (uint32_t i = 0; i < kAccumPerThread; ++i)
+                        final_accum[i] *= i % 4 < 2 ? weight0 : weight1;
+                }
                 // L2 epilogue: BF16 cast and NVLink scatter
                 constexpr uint32_t kNumRowsPerWarp = WG_BLOCK_M / 8;
 
