@@ -1779,8 +1779,11 @@ sm90_fp8_mega_moe_core(DG_SM90_FP8_MOE_CORE_ARGS_DECL) {
                     static_assert(kNumEpilogueWarpgroups == 1);
                     auto* output = reinterpret_cast<nv_bfloat16*>(smem_cd_base);
                     const auto activate = [](float g, float u) {
-                        g = __bfloat162float(__float2bfloat16_rn(g));
-                        u = __bfloat162float(__float2bfloat16_rn(u));
+                        // The SiTU helper already rounds both operands to BF16.
+                        if constexpr (not kUseSiTU) {
+                            g = __bfloat162float(__float2bfloat16_rn(g));
+                            u = __bfloat162float(__float2bfloat16_rn(u));
+                        }
                         if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
                             g = cute::min(g, kActivationClamp);
                             u = cute::min(cute::max(u, -kActivationClamp), kActivationClamp);

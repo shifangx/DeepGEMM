@@ -31,7 +31,6 @@ get_symm_buffer_size_for_sm90_mega_moe(
     const bool& use_fp8_dispatch, const std::string& activation) {
     DG_HOST_ASSERT(num_ranks > 0);
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
-    DG_HOST_ASSERT(use_fp8_dispatch or activation == "swiglu");
     DG_HOST_ASSERT(num_topk > 0 and num_topk <= 32);
     // SwiGLU and SiTU share one buffer layout: the activation only changes the L1 epilogue math.
     if (activation != "swiglu" and activation != "situ")
@@ -295,8 +294,18 @@ static void sm90_bf16_mega_moe_api(
     const std::optional<torch::Tensor>& stats, const torch::Tensor& sym_buffer,
     const std::vector<int64_t>& pointers, const int rank,
     const int capacity, const int experts, const int topk,
-    const std::optional<float>& clamp, const bool fast_math) {
+    const std::string& activation, const std::optional<float>& clamp,
+    const bool fast_math, const std::optional<float>& situ_beta_opt,
+    const std::optional<float>& situ_linear_beta_opt) {
     DG_HOST_ASSERT(jit->device.get_arch_major() == 9);
+    DG_HOST_ASSERT(activation == "swiglu" or activation == "situ");
+    const auto use_situ = activation == "situ";
+    const auto situ_beta = situ_beta_opt.value_or(0.0f);
+    const auto situ_linear_beta = situ_linear_beta_opt.value_or(0.0f);
+    DG_HOST_ASSERT(not use_situ or
+        (not clamp.has_value() and std::isfinite(situ_beta) and situ_beta > 0 and
+         std::isfinite(situ_linear_beta) and situ_linear_beta > 0));
+    DG_HOST_ASSERT(use_situ or (not situ_beta_opt.has_value() and not situ_linear_beta_opt.has_value()));
     DG_HOST_ASSERT(not pointers.empty() and pointers.size() <= layout::kNumMaxRanks);
     DG_HOST_ASSERT(rank >= 0 and static_cast<size_t>(rank) < pointers.size());
     DG_HOST_ASSERT(y.dim() == 2 and l1.dim() == 3 and l2.dim() == 3);
@@ -319,13 +328,13 @@ static void sm90_bf16_mega_moe_api(
     DG_HOST_ASSERT(activation_clamp >= 0);
     const auto [bytes, slice] = get_symm_buffer_size_for_sm90_mega_moe(
         static_cast<int>(pointers.size()), experts, capacity, topk, hidden, intermediate,
-        false, "swiglu");
+        false, activation);
     DG_HOST_ASSERT(sym_buffer.nbytes() >= static_cast<size_t>(bytes));
     const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_sf, l2_acts, l2_sf] = slice(sym_buffer);
     sm90_fp8_mega_moe(y, l1_acts, l1_sf, l2_acts, l2_sf, l1, l2, {}, {}, stats,
                      pointers, rank, capacity, local_experts, static_cast<int>(y.size(0)),
                      topk, hidden, intermediate, activation_clamp, fast_math,
-                     false, 0.0f, 0.0f, true);
+                     use_situ, situ_beta, situ_linear_beta, true);
     if (deep_jit::get_env<int>("DG_COMM_KERNEL_DEBUG", 0))
         sym_buffer.zero_();
 }

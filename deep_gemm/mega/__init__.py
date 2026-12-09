@@ -551,11 +551,15 @@ def sm90_bf16_mega_moe(y: torch.Tensor,
                       sym_buffer: SM90SymmBuffer,
                       cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
                       activation_clamp: Optional[float] = None,
-                      fast_math: bool = True):
+                      fast_math: bool = True,
+                      activation: str = 'swiglu',
+                      situ_beta: Optional[float] = None,
+                      situ_linear_beta: Optional[float] = None):
     """Routed Hopper MegaMoE with BF16 dispatch and GEMM operands."""
-    if (not isinstance(sym_buffer, SM90SymmBuffer) or sym_buffer.use_fp8_dispatch or
-            sym_buffer.activation != 'swiglu'):
-        raise ValueError('SM90 BF16 MegaMoE requires a BF16 SwiGLU SM90SymmBuffer')
+    if not isinstance(sym_buffer, SM90SymmBuffer) or sym_buffer.use_fp8_dispatch:
+        raise ValueError('SM90 BF16 MegaMoE requires a BF16 SM90SymmBuffer')
+    if sym_buffer.activation != activation:
+        raise ValueError(f'Activation mismatch: buffer={sym_buffer.activation!r}, call={activation!r}')
     if (tuple(l1_weights.shape[1:]) != (2 * sym_buffer.intermediate_hidden, sym_buffer.hidden) or
             tuple(l2_weights.shape[1:]) != (sym_buffer.hidden, sym_buffer.intermediate_hidden)):
         raise ValueError('SM90 BF16 MegaMoE weights do not match the symmetric buffer layout')
@@ -563,5 +567,5 @@ def sm90_bf16_mega_moe(y: torch.Tensor,
         y, l1_weights, l2_weights, cumulative_local_expert_recv_stats,
         sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
-        activation_clamp, fast_math,
+        activation, activation_clamp, fast_math, situ_beta, situ_linear_beta,
     )
