@@ -1,3 +1,4 @@
+#include <cuda_fp8.h>
 #pragma once
 
 #include <cutlass/arch/barrier.h>
