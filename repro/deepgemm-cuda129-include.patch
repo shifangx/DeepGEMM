@@ -1,7 +1,0 @@
-diff --git a/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh b/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh
-index de59a59..0e8d72c 100644
---- a/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh
-+++ b/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh
-@@ -1 +1,2 @@
-+#include <cuda_fp8.h>
- #pragma once
