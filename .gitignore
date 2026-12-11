@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.nsys-rep
+*.sqlite
+*.log
+/reports/reproduced.html
