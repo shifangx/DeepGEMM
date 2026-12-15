@@ -21,6 +21,12 @@ from deep_gemm.utils.dist import dist_print, init_dist
 
 
 MODEL_CONFIGS: Dict[str, Dict[str, int]] = {
+    'm2': {
+        'hidden': 1536,
+        'intermediate_hidden': 1536,
+        'num_experts': 512,
+        'num_topk': 12,
+    },
     'flash': {
         'hidden': 4096,
         'intermediate_hidden': 2048,
@@ -142,6 +148,7 @@ def _benchmark_case(
         (num_tokens, hidden), dtype=torch.bfloat16, device='cuda',
     )
 
+    activation = 'situ' if model_name == 'm2' else 'swiglu'
     # The arms share inputs and weights; each gets its own symmetric buffer.
     medians: Dict[str, float] = {}
     symm_bytes: Dict[str, int] = {}
@@ -157,6 +164,7 @@ def _benchmark_case(
             num_topk,
             hidden,
             intermediate_hidden,
+            activation=activation,
             **buffer_kwargs,
         )
         symm_bytes[arm] = buffer.buffer.numel()
@@ -177,8 +185,10 @@ def _benchmark_case(
                 buffer,
                 cumulative_local_expert_recv_stats=cumulative_recv_stats,
                 recipe=(128, 128, 128),
-                activation='swiglu',
-                activation_clamp=args.activation_clamp,
+                activation=activation,
+                activation_clamp=None if activation == 'situ' else args.activation_clamp,
+                situ_beta=10.0 if activation == 'situ' else None,
+                situ_linear_beta=10.0 if activation == 'situ' else None,
                 fast_math=bool(args.fast_math),
                 **launch_kwargs,
             )
