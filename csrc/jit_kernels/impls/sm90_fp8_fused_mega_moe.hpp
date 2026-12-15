@@ -39,6 +39,7 @@ public:
         int num_experts, num_topk;
         int num_ranks;
         float activation_clamp;
+        float situ_beta, situ_linear_beta;
         bool fast_math;
         int epilogue_registers;
         bool reuse_accum_as_final;
@@ -98,6 +99,7 @@ static void __instantiate_kernel() {{
         {},
         {}, {}, {},
         {}, {},
+        {}, {},
         {},
         {},
         {},
@@ -134,6 +136,7 @@ static void __instantiate_kernel() {{
     args.config.num_stages,
     args.config.num_dispatch_threads, args.config.num_non_epilogue_threads, args.config.num_epilogue_threads,
     args.launch_args.grid_dim.first, args.num_ranks,
+    to_string(args.situ_beta), to_string(args.situ_linear_beta),
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.epilogue_registers,
@@ -192,6 +195,7 @@ static void sm90_fp8_fused_mega_moe(
     const int& l2_act_sf_gran_k,
     const float& activation_clamp,
     const bool& fast_math,
+    const float& situ_beta, const float& situ_linear_beta,
     const int& num_tokens_bound = 0,
     const int& l2_lag_encoded = -1
 ) {
@@ -362,6 +366,8 @@ static void sm90_fp8_fused_mega_moe(
         .num_experts = num_experts, .num_topk = num_topk,
         .num_ranks = num_ranks,
         .activation_clamp = activation_clamp,
+        .situ_beta = situ_beta,
+        .situ_linear_beta = situ_linear_beta,
         .fast_math = fast_math,
         .epilogue_registers = epilogue_registers,
         .reuse_accum_as_final = reuse_accum_as_final,

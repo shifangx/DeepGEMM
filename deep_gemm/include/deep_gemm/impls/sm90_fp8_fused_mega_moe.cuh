@@ -12,6 +12,7 @@
 #include <cute/arch/copy_sm90_tma.hpp>
 
 #include <deep_gemm/common/math.cuh>
+#include <deep_gemm/common/sm90_situ.cuh>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/common/utils.cuh>
 #include <deep_gemm/comm/barrier.cuh>
@@ -69,7 +70,7 @@ template <
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
     uint32_t kNumEpilogueThreads,
     uint32_t kNumSMs, uint32_t kNumRanks,
-    float kActivationClamp,
+    float kSiTUBeta, float kSiTULinearBeta, float kActivationClamp,
     bool kFastMath,
     uint32_t kEpilogueRegisterBudget,
     bool kReuseAccumAsFinal,
@@ -2552,10 +2553,12 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                 }
 
                 if constexpr (kSwapABActive) {
-                    auto silu = [](float x) -> float {
+                    auto gated = [](float x, float up) -> float {
+                        if constexpr (kSiTUBeta > 0.f)
+                            return sm90_situ<kSiTUBeta, kSiTULinearBeta, kFastMath>(x, up);
                         const float e = kFastMath ? __expf(-x) : expf(-x);
                         const float sig = kFastMath ? math::fast_rcp(1.0f + e) : 1.0f / (1.0f + e);
-                        return x * sig;
+                        return x * sig * up;
                     };
                     auto clamp_gate = [](float& x) {
                         if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
@@ -2587,7 +2590,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             clamp_gate(g0);
                             clamp_up(u0);
                             smem_cd_swap_l1_fp32[swap_l1_fp32_idx(token_0, out_col_base)] =
-                                silu(g0) * u0;
+                                gated(g0, u0);
                         }
                         if (token_1 < valid_m) {
                             float g1 = final_accum[i * 4 + 1];
@@ -2595,7 +2598,7 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                             clamp_gate(g1);
                             clamp_up(u1);
                             smem_cd_swap_l1_fp32[swap_l1_fp32_idx(token_1, out_col_base)] =
-                                silu(g1) * u1;
+                                gated(g1, u1);
                         }
                     };
 
@@ -2719,10 +2722,12 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity())
                         x = cute::min(cute::max(x, -kActivationClamp), kActivationClamp);
                 };
-                auto silu = [](float x) -> float {
+                auto gated = [](float x, float up) -> float {
+                    if constexpr (kSiTUBeta > 0.f)
+                        return sm90_situ<kSiTUBeta, kSiTULinearBeta, kFastMath>(x, up);
                     if constexpr (kFastMath)
-                        return sm90_fp8_fused_mega_moe_silu_ftz_exp(x);
-                    return x * (1.0f / (1.0f + expf(-x)));
+                        return sm90_fp8_fused_mega_moe_silu_ftz_exp(x) * up;
+                    return x * (1.0f / (1.0f + expf(-x))) * up;
                 };
 
                 // Rows at or beyond `valid_m` are computed like the others; nothing of theirs is observable (the staging and SF stores
@@ -2750,11 +2755,11 @@ sm90_fp8_fused_mega_moe_impl(void* y,
                     clamp_up(u_r1_c1);
 
                     const uint32_t g = p / kPairsPerSFGroup;
-                    swiglu_r0[p][0] = silu(g_r0_c0) * u_r0_c0;
-                    swiglu_r0[p][1] = silu(g_r0_c1) * u_r0_c1;
+                    swiglu_r0[p][0] = gated(g_r0_c0, u_r0_c0);
+                    swiglu_r0[p][1] = gated(g_r0_c1, u_r0_c1);
                     amax_r0[g] = fmaxf(amax_r0[g], fmaxf(fabsf(swiglu_r0[p][0]), fabsf(swiglu_r0[p][1])));
-                    swiglu_r1[p][0] = silu(g_r1_c0) * u_r1_c0;
-                    swiglu_r1[p][1] = silu(g_r1_c1) * u_r1_c1;
+                    swiglu_r1[p][0] = gated(g_r1_c0, u_r1_c0);
+                    swiglu_r1[p][1] = gated(g_r1_c1, u_r1_c1);
                     amax_r1[g] = fmaxf(amax_r1[g], fmaxf(fabsf(swiglu_r1[p][0]), fabsf(swiglu_r1[p][1])));
                 }
 

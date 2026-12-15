@@ -31,6 +31,7 @@ public:
         int num_experts, num_topk;
         int num_ranks;
         float activation_clamp;
+        float situ_beta, situ_linear_beta;
         bool fast_math;
         bool bf16_scaled_accum;
         KernelPhase kernel_phase;
@@ -85,6 +86,7 @@ static void __instantiate_kernel() {{
         {},
         {}, {}, {},
         {}, {},
+        {}, {},
         {},
         {},
         {},
@@ -104,6 +106,7 @@ static void __instantiate_kernel() {{
     args.config.num_stages,
     args.config.num_dispatch_threads, args.config.num_non_epilogue_threads, args.config.num_epilogue_threads,
     args.config.num_sms, args.num_ranks,
+    to_string(args.situ_beta), to_string(args.situ_linear_beta),
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.config.swap_ab ? "true" : "false",
@@ -143,7 +146,8 @@ static void sm90_fp8_mega_moe(
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
-    const bool& fast_math
+    const bool& fast_math,
+    const float& situ_beta, const float& situ_linear_beta
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -257,6 +261,8 @@ static void sm90_fp8_mega_moe(
         .num_experts = num_experts, .num_topk = num_topk,
         .num_ranks = num_ranks,
         .activation_clamp = activation_clamp,
+        .situ_beta = situ_beta,
+        .situ_linear_beta = situ_linear_beta,
         .fast_math = fast_math,
         .bf16_scaled_accum = bf16_scaled_accum,
         .kernel_phase = SM90FP8MegaMoERuntime::KernelPhase::Linear1,

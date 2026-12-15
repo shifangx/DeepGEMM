@@ -480,6 +480,8 @@ def fp8_mega_moe(y: torch.Tensor,
                  activation: str = 'swiglu',
                  activation_clamp: Optional[float] = None,
                  fast_math: bool = True,
+                 situ_beta: Optional[float] = None,
+                 situ_linear_beta: Optional[float] = None,
                  *,
                  num_tokens_bound: Optional[int] = None):
     """SM90 (Hopper) MegaMoE entry point.
@@ -488,6 +490,10 @@ def fp8_mega_moe(y: torch.Tensor,
     weight SF layout matches the convention used by ``DeepSeekV4FlashFp8`` /
     DeepEP, so the same SF tensors can be physically shared between the
     DeepEP path and this kernel.
+
+    With activation='situ', supply two positive finite betas and no clamp.
+    Gate and up round to BF16 before sigmoid(g) * beta * tanh(g / beta)
+    * linear_beta * tanh(u / linear_beta). Both arms support this contract.
 
     An ``SM90FusedSymmBuffer`` selects the single-kernel implementation.
     ``num_tokens_bound`` (fused only) is an upper bound on this call's
@@ -507,7 +513,8 @@ def fp8_mega_moe(y: torch.Tensor,
             fast_math,
             sym_buffer.num_ring_tokens,
             0 if num_tokens_bound is None else num_tokens_bound,
-            sym_buffer.l2_lag_encoded, sym_buffer.l2_act_sf_gran_k
+            sym_buffer.l2_lag_encoded, sym_buffer.l2_act_sf_gran_k,
+            situ_beta, situ_linear_beta
         )
         return
     if num_tokens_bound is not None:
@@ -522,5 +529,5 @@ def fp8_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math, situ_beta, situ_linear_beta
     )

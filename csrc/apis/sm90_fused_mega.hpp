@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sm90_moe_activation.hpp"
 #include <functional>
 #include <limits>
 #include <optional>
@@ -34,8 +35,7 @@ get_symm_buffer_layout_for_sm90_fused_mega_moe(
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     if (not use_fp8_dispatch)
         DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE supports FP8 dispatch only");
-    if (activation != "swiglu")
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE supports the swiglu activation only");
+    check_sm90_activation(activation);
     DG_HOST_ASSERT(num_max_tokens_per_rank > 0 and
                    num_max_tokens_per_rank % layout::kSM90FusedLCMBlockM == 0);
     if (hidden <= 0 or hidden % 128 != 0 or intermediate_hidden <= 0 or intermediate_hidden % 128 != 0)
@@ -193,7 +193,9 @@ static void sm90_fused_fp8_mega_moe(
     const int& num_ring_tokens,
     const int& num_tokens_bound,
     const int& l2_lag_encoded,
-    const int& l2_act_sf_gran_k
+    const int& l2_act_sf_gran_k,
+    const std::optional<float>& situ_beta_opt,
+    const std::optional<float>& situ_linear_beta_opt
 ) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
@@ -207,8 +209,8 @@ static void sm90_fused_fp8_mega_moe(
     const auto [rm, rn, rk] = recipe;
     if (rm != 128 or rn != 128 or rk != 128)
         DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE requires recipe=(128, 128, 128)");
-    if (activation != "swiglu")
-        DG_HOST_UNREACHABLE("SM90 fused FP8 MegaMoE supports the swiglu activation only");
+    const auto [situ_beta, situ_linear_beta] = get_sm90_situ_betas(
+        activation, activation_clamp_opt, situ_beta_opt, situ_linear_beta_opt);
 
     // Activation checks
     const auto activation_clamp =
@@ -281,7 +283,7 @@ static void sm90_fused_fp8_mega_moe(
                             num_tokens, num_topk,
                             hidden, intermediate_hidden,
                             num_ring_tokens, l2_act_sf_gran_k,
-                            activation_clamp, fast_math,
+                            activation_clamp, fast_math, situ_beta, situ_linear_beta,
                             num_tokens_bound, l2_lag_encoded);
 
     if (get_env<int>("DG_COMM_KERNEL_DEBUG"))
